@@ -1,22 +1,4 @@
 # -*- coding: utf-8 -*-
-"""
-特征选择组合比较：四种排名 × 五个预测模型，分别报告20个组合。
-各组合独立按自身CV平均F1选择N*，完全并列取较小N；不跨模型平均、不自动选冠军。
-外层5折/内层3折；完整开发集再用5折确定各组合最终N*；独立测试单独报告。
-原始类别+时间组联合分层、seed=42、20%留出、基础参数、无SMOTE、阈值0.5保留。
-删除外部独热展开：一项原始预测变量始终占输入的一列。
-XGBoost原生类别；FT/TabNet类别嵌入；TabPFN显式类别索引；RF与LASSO整数编码。
-不进行缺失值填补；编码词表和缩放只在当前训练部分拟合，验证/测试新类别映射到保留代码0。
-保留全特征对照、预测记录、95%CI、缓存续跑和稳定性分析。
-补充检验保留Boruta-SHAP–TabPFN为固定参考，不代表程序选定的最佳搭配。
-新增外层五折实际选择稳健性：Nogueira主指标、Jaccard、入选频率和N*分布。
-新增外层表只做结果汇总，不重新训练，不影响每个组合N*的选择。
-默认结果目录：原输出目录/per_combination_no_onehot_outer_stability。
-旧去独热版数据/权重/训练配置/环境完全一致时，可验证后复用模型缓存。
---outer-stability-only可直接从完整旧外层结果表汇总，不需要原数据或权重。
-Windows：检查DATA_PATH、TABPFN_MODEL_PATH后运行本文件。
-可选 --validate-only、--development-only、--outer-stability-only、--outer-results、--data、--output；详见RESULTS_GUIDE.txt。
-"""
 
 import os
 import gc
@@ -76,11 +58,7 @@ np.random.seed(RANDOM_STATE)
 random.seed(RANDOM_STATE)
 
 
-# ----------------------------------------------------------------------
-# ★ 修改成你的数据路径
-# ----------------------------------------------------------------------
-
-DATA_PATH = r"E:\w\port\fin6yZ.csv"
+DATA_PATH = r"E:\w\port\fin6.csv"
 
 TARGET_COL = "severity_level"
 
@@ -95,7 +73,6 @@ PREVIOUS_OUTPUT_DIR = Path(
     "binary_feature_selection_nooh_1127"
 )
 
-# 保留旧结果；数据、权重、训练配置及环境一致时可自动复用原目录缓存。
 OUTPUT_DIR = PREVIOUS_OUTPUT_DIR / "per_combination_no_onehot_outer_stability"
 
 OUTPUT_DIR.mkdir(
@@ -122,36 +99,13 @@ TEST_SIZE = 0.20
 ASSOCIATION_THRESHOLD = 0.90
 
 
-# ----------------------------------------------------------------------
-# N* search
-#
-# 2:
-#   先搜索 5,7,9,11...
-#   然后自动补充最优区域附近的N
-#
-# 1:
-#   逐个搜索 5,6,7,8...
-#
-# 第一次运行强烈建议 = 2
-# ----------------------------------------------------------------------
-
 MIN_FEATURES = 5
 
 N_SEARCH_STEP = 2
 
 
-# ----------------------------------------------------------------------
-# N* validation
-#
-# 五个模型严格共享同一个分层5折划分。
-# 这里只使用单次5-fold，不使用5-fold×3，
-# 否则CPU环境下FT-Transformer、TabNet和TabPFN运行时间会很长。
-# ----------------------------------------------------------------------
-
 FS_CV_SPLITS = 5
 
-# 所有模型共享外层折和评价指标；每个方法×模型组合单独确定N*及特征集合。
-# 预处理器只在每个训练折内拟合，绝不接触该折验证数据。
 EVALUATORS = [
     "XGBoost",
     "RF",
@@ -161,35 +115,13 @@ EVALUATORS = [
 ]
 
 
-# ----------------------------------------------------------------------
-# N* definition
-#
-# 每个方法×模型组合，在实际已评估候选N中取自身CV平均F1最高的N。
-# 只有未四舍五入的最高F1完全相同时，选择特征数量较少的N。
-# Recall及其余指标用于报告，不作为N*筛选约束；不使用容差或1SE。
-# ----------------------------------------------------------------------
-
 NSTAR_SELECTION_RULE = "maximum_within_combination_CV_mean_F1"
 
 NSTAR_TIE_BREAK = "smallest_N_on_exact_unrounded_F1_tie"
 
 
-# ----------------------------------------------------------------------
-# Boruta-SHAP
-#
-# 第一次跑：8
-# 正式稳定性验证可提高到15~20
-# ----------------------------------------------------------------------
 
 BORUTA_ROUNDS = 8
-
-
-# ----------------------------------------------------------------------
-# FT-Transformer
-#
-# 这里只作为代表性评估器。
-# 不进行超参数优化。
-# ----------------------------------------------------------------------
 
 FT_EPOCHS = 20
 
@@ -212,17 +144,8 @@ TABNET_VIRTUAL_BATCH_SIZE = 32
 TABNET_MIN_TAIL_BATCH = 16
 
 
-# ----------------------------------------------------------------------
-# TabPFN baseline
-#
-# n_estimators越大通常越慢。这里使用8个集成成员作为CPU基线。
-# 首次运行TabPFN可能需要按其官方机制取得预训练权重。
-# ----------------------------------------------------------------------
-
 TABPFN_N_ESTIMATORS = 8
 
-# 已手动下载的TabPFN-3.5权重。
-# 使用绝对路径，程序不会再依赖在线下载。
 TABPFN_MODEL_PATH = Path(
     r"E:\w\port\models\tabpfn-v3.5-fast-20260909.safetensors"
 )
@@ -232,27 +155,6 @@ TABPFN_MODEL_PATH = Path(
 # 2. STABILITY SETTINGS
 # ======================================================================
 
-"""
-稳定性实验：
-
-5-fold × 3 repeats
-= 15次不同训练子集
-
-每次重新进行：
-    MI
-    LASSO
-    mRMR
-    Boruta-SHAP
-
-然后与“完整训练集排名”比较。
-
-为了控制时间：
-稳定性阶段Boruta-SHAP只运行4轮。
-
-正式最终论文如果时间允许：
-    STABILITY_REPEATS = 5
-    BORUTA_STABILITY_ROUNDS = 6~10
-"""
 
 STABILITY_SPLITS = 5
 
@@ -265,29 +167,21 @@ BORUTA_STABILITY_ROUNDS = 4
 # 3. FEATURE TYPE SETTINGS
 # ======================================================================
 
-"""
-根据你的当前数据结构，
-下面这些变量强制视为数值/等级变量。
 
-如果你的文件列名完全一致，不需要修改。
-"""
 
 # ======================================================================
 # 3. FEATURE TYPE SETTINGS
 # ======================================================================
 
-# 仅作为标识，直接删除
 ID_COLS = [
     "File_Name",
 ]
 
-# 只用于分层、子组评估和分国家SHAP，不进入预测模型
 GROUP_ONLY_COLS = [
     "Country",
     "Year",
 ]
 
-# 连续数值变量
 CONTINUOUS_COLS = [
     "Wind_Speed",
     "Wave_Height",
@@ -295,12 +189,12 @@ CONTINUOUS_COLS = [
     "Ship_Age",
 ]
 
-# 有序类别变量：经过映射后作为有序数值
+
 ORDINAL_COLS = [
     "Visibility",
 ]
 
-# 无序类别变量：单列类别标识；各模型分别采用原生类别、嵌入或整数编码
+
 NOMINAL_COLS = [
     "Wind_Direction",
     "Ship_Type",
@@ -308,7 +202,7 @@ NOMINAL_COLS = [
     "Operation_Status",
 ]
 
-# 原始值为Yes/No，需要转换成0/1
+
 BINARY_TEXT_COLS = [
     "Known_Device_Defects",
     "Certificate_Valid",
@@ -317,7 +211,6 @@ BINARY_TEXT_COLS = [
     "Known_Port_Facility_Malfunctions",
 ]
 
-# 原始数据中已经是0/1
 BINARY_NUMERIC_COLS = [
     "History_Of_Prior_Violations",
     "Language_Compatibility",
@@ -330,7 +223,7 @@ BINARY_NUMERIC_COLS = [
     "occurred_at_night",
 ]
 
-# 所有进入模型的数值列
+
 MODEL_NUMERIC_COLS = (
     CONTINUOUS_COLS
     + ORDINAL_COLS
@@ -338,7 +231,6 @@ MODEL_NUMERIC_COLS = (
     + BINARY_NUMERIC_COLS
 )
 
-# MI需要把这些变量识别为离散变量
 DISCRETE_NUMERIC_COLS = (
     ORDINAL_COLS
     + BINARY_TEXT_COLS
@@ -348,7 +240,7 @@ DISCRETE_NUMERIC_COLS = (
 # 为兼容原代码中的其他调用
 FORCE_NUMERIC = MODEL_NUMERIC_COLS
 
-# 仍然只在基础清洗时直接删除文件名
+
 DROP_COLS = ID_COLS
 
 
@@ -624,10 +516,7 @@ def convert_target_to_binary(
 # ======================================================================
 
 def standardize_ship_type(value):
-    """
-    将原始41种船型统一为：
-    Bulk carrier / Container / Tanker / Ro-ro / Tugboat / Others
-    """
+  
 
     if pd.isna(value):
         raise ValueError("Ship_Type contains missing values; imputation is disabled.")
@@ -728,14 +617,6 @@ def clean_data(
             existing_drop_cols
         )
 
-    # --------------------------------------------------------------
-    # Force numeric
-    # --------------------------------------------------------------
-
-    # --------------------------------------------------------------
-    # 统一文本格式
-    # --------------------------------------------------------------
-
     for col in [c for c in df if pd.api.types.is_object_dtype(df[c].dtype) or pd.api.types.is_string_dtype(df[c].dtype)]:
         df[col] = df[col].apply(
             lambda value:
@@ -744,10 +625,7 @@ def clean_data(
             else value
         )
 
-    # --------------------------------------------------------------
-    # 连续变量
-    # --------------------------------------------------------------
-
+   
     for col in [
         "Wind_Speed",
         "Wave_Height",
@@ -760,8 +638,7 @@ def clean_data(
                 errors="coerce"
             )
 
-    # 不填补缺失值；无法识别的数值或类别将在下面的完整性检查中报错。
-
+ 
     # --------------------------------------------------------------
     # Visibility：有序类别
     # Bad < Moderate < Good
@@ -781,9 +658,6 @@ def clean_data(
             "good": 2,
         })
 
-    # --------------------------------------------------------------
-    # Yes/No变量转换为0/1
-    # --------------------------------------------------------------
 
     for col in BINARY_TEXT_COLS:
 
@@ -801,10 +675,6 @@ def clean_data(
                 "0": 0,
                 "1": 1,
             })
-
-    # --------------------------------------------------------------
-    # 原本已经是0/1的变量
-    # --------------------------------------------------------------
 
     for col in BINARY_NUMERIC_COLS:
 
@@ -833,9 +703,6 @@ def clean_data(
                     f"{invalid_values}"
                 )
 
-    # --------------------------------------------------------------
-    # Ship_Type统一为6类
-    # --------------------------------------------------------------
 
     if "Ship_Type" in df.columns:
         df["Ship_Type"] = (
@@ -845,9 +712,6 @@ def clean_data(
             )
         )
 
-    # --------------------------------------------------------------
-    # 无序类别格式统一
-    # --------------------------------------------------------------
 
     for col in NOMINAL_COLS:
 
@@ -865,9 +729,6 @@ def clean_data(
             .str.lower()
         )
 
-    # --------------------------------------------------------------
-    # Empty columns
-    # --------------------------------------------------------------
 
     _require_complete_input(df, "Numeric and category conversion")
 
@@ -892,9 +753,6 @@ def clean_data(
             empty_cols
         )
 
-    # --------------------------------------------------------------
-    # Constant columns
-    # --------------------------------------------------------------
 
     constant_cols = []
 
@@ -932,9 +790,6 @@ def clean_data(
     return df
 
 
-# ======================================================================
-# 9. FEATURE TYPES
-# ======================================================================
 
 def get_feature_types(X):
 
@@ -950,7 +805,6 @@ def get_feature_types(X):
         if col in X.columns
     ]
 
-    # 检查是否存在没有分类的预测变量
     classified = set(
         numeric_cols
         + categorical_cols
@@ -5614,7 +5468,6 @@ def main():
         print("Development results ready; no holdout predictions or metrics computed.")
         print("Review: DEVELOPMENT_COMBINATION_REVIEW.csv")
         return
-    # 到这里，方法配置、各N*、最终特征均已确定，之后才读取holdout标签计算结果。
     bundles = _holdout_evaluation(train, train_y, test, test_y,
                                   reference, nstar, evaluator_summary, outer_summary)
     _baseline_statistics(test_y, bundles)
